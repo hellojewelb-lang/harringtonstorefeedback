@@ -1163,11 +1163,24 @@ const LITE = (()=>{
   }catch(e){ return new URLSearchParams(location.search).get('lite')==='1'; }
 })();
 if(LITE){
-  // Swap Chart.js for a do-nothing stand-in so no canvas is ever drawn.
-  window.Chart = class { constructor(){} destroy(){} resize(){} update(){} };
+  // Swap Chart.js for a stand-in: the small charts elsewhere are never drawn,
+  // but the Trends page charts ARE drawn (only while Trends is open — they are
+  // removed again on leaving it), with no animation and at 1× resolution so
+  // they stay light. Without this the Trends page was just empty boxes.
+  const _RealChart = window.Chart;
+  if(_RealChart){
+    _RealChart.defaults.devicePixelRatio = 1;
+    _RealChart.defaults.animation = false;
+  }
+  window.Chart = class {
+    constructor(el, cfg){
+      if(_RealChart && el && el.id && el.id.indexOf('ch-')===0) return new _RealChart(el, cfg);
+    }
+    destroy(){} resize(){} update(){}
+  };
   window.Chart.defaults = {};
   const st = document.createElement('style');
-  st.textContent = '*{animation:none!important;transition:none!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important;box-shadow:none!important;text-shadow:none!important}canvas{display:none!important}';
+  st.textContent = '*{animation:none!important;transition:none!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important;box-shadow:none!important;text-shadow:none!important}canvas:not([id^="ch-"]){display:none!important}';
   document.head.appendChild(st);
 }
 // Row positions differ between the full and the Recent view, and the
@@ -1198,7 +1211,7 @@ if(typeof Chart !== 'undefined'){
 // page, that they're on the latest version — no need to trust GitHub's
 // commit date or a file's Modified date, which have both caused confusion.
 // ═══════════════════════════════════════════════════════════
-const APP_BUILD = '2026-12-07a';
+const APP_BUILD = '2026-12-07b';
 (function showBuildTag(){
   const el = document.getElementById('buildTag');
   if(el) el.textContent = 'Updated ' + APP_BUILD + (LITE ? ' · Lite mode' : '');
