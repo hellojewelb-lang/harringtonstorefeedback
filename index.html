@@ -1154,6 +1154,7 @@ table thead th{background:#f0f2fa;font-size:11px;font-weight:700;color:#6b7280;t
 // the background refresh runs every 30s instead of 10s. All data, tables,
 // notes and saving work exactly the same. Other users are unaffected.
 // ═══════════════════════════════════════════════════════════
+const LITE_HISTORY = new URLSearchParams(location.search).get('history')==='1';
 const LITE = (()=>{
   try{
     const q = new URLSearchParams(location.search).get('lite');
@@ -1188,7 +1189,7 @@ if(LITE){
 // whenever this browser switches between views, drop that shield rather than
 // let it point at the wrong rows. (Writes already queued are unaffected.)
 try{
-  const _view = LITE ? 'recent' : 'full';
+  const _view = (LITE && !LITE_HISTORY) ? 'recent' : 'full';
   const _prev = localStorage.getItem('ams_view') || 'full'; // browsers before this change were all on the full view
   if(_prev !== _view) localStorage.removeItem('ams_pw');
   localStorage.setItem('ams_view', _view);
@@ -1211,10 +1212,23 @@ if(typeof Chart !== 'undefined'){
 // page, that they're on the latest version — no need to trust GitHub's
 // commit date or a file's Modified date, which have both caused confusion.
 // ═══════════════════════════════════════════════════════════
-const APP_BUILD = '2026-12-07b';
+const APP_BUILD = '2026-12-07c';
 (function showBuildTag(){
   const el = document.getElementById('buildTag');
-  if(el) el.textContent = 'Updated ' + APP_BUILD + (LITE ? ' · Lite mode' : '');
+  if(el) el.textContent = 'Updated ' + APP_BUILD + (LITE ? (LITE_HISTORY ? ' · Lite mode · all since June' : ' · Lite mode') : '');
+  // Lite mode only: a header button to switch between "newest ~400" and
+  // "all complaints since June" (one page reload either way).
+  if(LITE){
+    const home = document.querySelector('button.hdr-icon-btn[title="Go to Overview"]');
+    if(home && home.parentNode){
+      const b = document.createElement('button');
+      b.className = 'hdr-icon-btn';
+      b.textContent = LITE_HISTORY ? '↩ Recent only' : '📂 All since June';
+      b.title = LITE_HISTORY ? 'Go back to the newest ~400 complaints (lighter)' : 'Load every complaint since June (takes a few seconds)';
+      b.onclick = ()=>{ location.href = location.pathname + (LITE_HISTORY ? '?lite=1' : '?lite=1&history=1'); };
+      home.parentNode.insertBefore(b, home);
+    }
+  }
 })();
 
 // ═══════════════════════════════════════════════════════════
@@ -2215,6 +2229,18 @@ function renderSidebar(rows, periodLabel){
 // ═══════════════════════════════════════════════════════════
 // TABLE RENDER
 // ═══════════════════════════════════════════════════════════
+// Lite mode loads every complaint since June (≈10,000), but drawing that
+// many table rows at once (each with dropdowns and a note box) froze slower
+// computers. So in Lite mode each table shows the first 150 rows and a
+// "Show more" button adds 150 at a time. Counts, totals and charts still use
+// ALL rows; filters and sorting still work on ALL rows before the cut.
+const LITE_ROW_STEP = 150;
+const _liteRowLimit = {};
+function liteShowMore(tab){
+  _liteRowLimit[tab] = (_liteRowLimit[tab] || LITE_ROW_STEP) + LITE_ROW_STEP;
+  renderTab(tab);
+}
+
 function renderRows(rows, tbodyId, showDate, metaId, emptyId, tab){
   const tbody = document.getElementById(tbodyId);
   // Preserve a note someone is actively typing — a note only saves when the
@@ -2286,7 +2312,9 @@ function renderRows(rows, tbodyId, showDate, metaId, emptyId, tab){
     });
   }
 
-  tbody.innerHTML = sorted.map(r=>{
+  const _lim = LITE ? (_liteRowLimit[tab] || LITE_ROW_STEP) : Infinity;
+  const _shown = sorted.length > _lim ? sorted.slice(0, _lim) : sorted;
+  tbody.innerHTML = _shown.map(r=>{
     const s = getS(r.idx), p = getP(r.idx), a = getA(r.idx);
     const isUrg = isUrgent(r.idx);
     const isRes = s==='Resolved';
@@ -2333,7 +2361,9 @@ function renderRows(rows, tbodyId, showDate, metaId, emptyId, tab){
       </td>
       <td class="col-comment"><textarea class="comment-inp" placeholder="Add note…" onblur="chgC(${r.idx},this)" title="Add a comment or note">${getC(r.idx).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}</textarea><button type="button" class="btn-save-note" onclick="saveNote(${r.idx},this)" title="Save this note">Save</button><div class="comment-log">${getCL(r.idx).map(e=>`<div class="comment-by">${e}</div>`).join('')}</div></td>
     </tr>`;
-  }).join('');
+  }).join('') + (_shown.length < sorted.length
+    ? `<tr class="lite-more-row"><td colspan="20" style="text-align:center;padding:14px"><button type="button" onclick="liteShowMore('${tab}')" style="padding:8px 18px;border-radius:8px;border:1px solid #3b82f6;background:#eff6ff;color:#1d4ed8;font-weight:700;cursor:pointer">Show ${Math.min(LITE_ROW_STEP, sorted.length-_shown.length)} more (showing ${_shown.length} of ${sorted.length})</button></td></tr>`
+    : '');
 
   // Restore whatever the person was mid-typing before this redraw wiped it.
   if(_focusedNote){
@@ -3718,9 +3748,12 @@ function sidebarFilter(type, value) {
 // has far less to download and process. Saved edits are keyed by order number
 // + timestamp, so they match the same complaints in either view. The full
 // data stays untouched in the sheet and in everyone else's normal dashboard.
-const SHEET_CSV_URL = LITE
-  ? 'https://docs.google.com/spreadsheets/d/e/2PACX-1vTOB_MFqtm-CJzEv9CS9Q5F89y10FseecQ36UmYzbjXp6jP4jVCc4aOX7Afhchpp_Tii5_wXUXeciT8/pub?gid=1652780042&single=true&output=csv'
-  : 'https://docs.google.com/spreadsheets/d/e/2PACX-1vTOB_MFqtm-CJzEv9CS9Q5F89y10FseecQ36UmYzbjXp6jP4jVCc4aOX7Afhchpp_Tii5_wXUXeciT8/pub?gid=38573154&single=true&output=csv';
+// Dec 2026: Lite mode normally loads only the newest ~400 complaints. The
+// "📂 All since June" header button reloads it with ?history=1, which loads
+// every complaint once at start-up (not remembered — the next normal open is
+// light again, so a slow computer can always get back out with a refresh).
+// Background refreshes in all modes read only the small "Recent" tab.
+const SHEET_CSV_URL = (LITE && !LITE_HISTORY) ? 'https://docs.google.com/spreadsheets/d/e/2PACX-1vTOB_MFqtm-CJzEv9CS9Q5F89y10FseecQ36UmYzbjXp6jP4jVCc4aOX7Afhchpp_Tii5_wXUXeciT8/pub?gid=1652780042&single=true&output=csv' : 'https://docs.google.com/spreadsheets/d/e/2PACX-1vTOB_MFqtm-CJzEv9CS9Q5F89y10FseecQ36UmYzbjXp6jP4jVCc4aOX7Afhchpp_Tii5_wXUXeciT8/pub?gid=38573154&single=true&output=csv';
 const SHEET_REFRESH_URL = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vTOB_MFqtm-CJzEv9CS9Q5F89y10FseecQ36UmYzbjXp6jP4jVCc4aOX7Afhchpp_Tii5_wXUXeciT8/pub?gid=1652780042&single=true&output=csv';
 
 // ── ReAmaze + Shopify config ─────────────────────────────────
