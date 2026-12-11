@@ -1505,7 +1505,10 @@ async function _flushWrites(){
     try{
       const res  = await fetch(url, {cache:'no-store'});
       const json = await res.json().catch(()=>null);
-      if(json && json.success){
+      // (2026-12-11) json.stale = the server already has a NEWER change from
+      // this same person for this field (e.g. an old queued copy resent from
+      // another tab). It was correctly ignored — treat it as done, not failed.
+      if(json && (json.success || json.stale)){
         ok = true;
         const t = new Date().toLocaleString('en-GB',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
         setSyncStatus(`saved ${t} (${field})`, true);
@@ -1526,6 +1529,7 @@ async function _flushWrites(){
         saveWriteQueue(); // persist: item is now "waiting to retry" — still outstanding
         setTimeout(()=>{
           _backoffWaiting = _backoffWaiting.filter(x=>x!==retryItem);
+          if(retryItem.cancelled){ saveWriteQueue(); return; } // a newer change to this field replaced it
           _writeQ.push(retryItem);
           saveWriteQueue();
           _flushWrites();
@@ -1602,6 +1606,13 @@ function markPendingWrite(idx, field, value){
 }
 function applyPendingShield(fresh, field){
   const now = Date.now();
+  // (2026-12-11) While live reads from Apps Script are working (see
+  // fetchLiveOverrides), the sheet is read directly — no publish-to-web lag —
+  // so our own write only needs shielding until it lands (seconds). A 7-day
+  // shield then just hides other teammates' newer changes. Fall back to the
+  // long window only if live reads aren't available. Notes (C) keep the long
+  // window exactly as before.
+  const grace = (field !== 'C' && now - _liveOkAt < 2*60*1000) ? 10*60*1000 : PENDING_WRITE_GRACE_MS;
   let prunedAny = false;
   Object.keys(_pendingWrites).forEach(key=>{
     const sep = key.lastIndexOf(':');
@@ -1609,7 +1620,7 @@ function applyPendingShield(fresh, field){
     const f   = key.slice(sep+1);
     if(f !== field) return;
     const pw = _pendingWrites[key];
-    if(now - pw.ts > PENDING_WRITE_GRACE_MS){ delete _pendingWrites[key]; prunedAny = true; return; }
+    if(now - pw.ts > grace){ delete _pendingWrites[key]; prunedAny = true; return; }
     if(fresh[idx] === pw.value){ delete _pendingWrites[key]; prunedAny = true; return; } // sheet caught up — confirmed
     fresh[idx] = pw.value; // still stale — keep our own recent write
   });
@@ -1619,13 +1630,24 @@ function applyPendingShield(fresh, field){
 function pushOverride(orderNumber, field, value){
   if(!APPS_SCRIPT_URL || !orderNumber) return;
   const username = localStorage.getItem('ams_username') || 'Unknown';
+  const ct = Date.now(); // when this change was made — lets the server ignore an older copy arriving late
   const url = APPS_SCRIPT_URL
     + '?action=write'
     + '&orderNumber=' + encodeURIComponent(orderNumber)
     + '&field='       + encodeURIComponent(field)
     + '&value='       + encodeURIComponent(value)
-    + '&username='    + encodeURIComponent(username);
-  _writeQ.push({url, field});
+    + '&username='    + encodeURIComponent(username)
+    + '&ct='          + ct;
+  // (2026-12-11) Only the newest change to the same order + field needs
+  // sending. Drop any older copy still waiting in the queue (or waiting to
+  // retry) so it can't land after this one and flip the tag back.
+  for(let i = _writeQ.length - 1; i >= 0; i--){
+    const q = _writeQ[i];
+    if(q.order === orderNumber && q.field === field) _writeQ.splice(i, 1);
+  }
+  _backoffWaiting.forEach(q=>{ if(q.order === orderNumber && q.field === field) q.cancelled = true; });
+  _backoffWaiting = _backoffWaiting.filter(q=>!q.cancelled);
+  _writeQ.push({url, field, order: orderNumber, ct});
   saveWriteQueue(); // persist immediately — outlives a tab close before this even starts sending
   const pending = _writeQ.length + (_writeBusy ? 1 : 0);
   setSyncStatus(`saving${pending > 1 ? ` (${pending})` : ''}…`, true);
@@ -1997,14 +2019,80 @@ async function loadChangeLog(){
   }
 }
 
+// ── Live overrides (2026-12-11) ──────────────────────────────────
+// The published CSV below can run hours (even 1.5 days) behind the sheet, so
+// a teammate's tag change didn't reach anyone else until Google refreshed it,
+// and could look "reverted" in the meantime. Each poll now also asks Apps
+// Script for just the rows changed since the last poll (small and fast), and
+// those win over the published copy until the published copy catches up.
+let LIVE_OV = {};      // OrderNumber -> latest row from the live sheet
+let _liveSince = '';   // newest LastUpdated already received (server time)
+var _liveOkAt = 0;     // when a live read last succeeded (var: read by applyPendingShield, defined above)
+try{
+  const s = JSON.parse(localStorage.getItem('ams_live') || '{}');
+  LIVE_OV = s.rows || {}; _liveSince = s.since || '';
+} catch(e){}
+function saveLive(){ try{ localStorage.setItem('ams_live', JSON.stringify({rows: LIVE_OV, since: _liveSince})); }catch(e){} }
+
+async function fetchLiveOverrides(){
+  if(!APPS_SCRIPT_URL) return false;
+  const since = _liveSince || new Date(Date.now() - 3*24*60*60*1000).toISOString();
+  try{
+    const res  = await fetch(APPS_SCRIPT_URL + '?action=since&since=' + encodeURIComponent(since) + '&t=' + Date.now(), {cache:'no-store'});
+    const json = await res.json();
+    if(!json || !Array.isArray(json.rows)) return false; // older Apps Script without ?action=since
+    json.rows.forEach(r=>{
+      const k  = String(r.OrderNumber || '').trim();
+      if(!k) return;
+      const lu = String(r.LastUpdated || '');
+      const cur = LIVE_OV[k];
+      if(!cur || String(cur.LastUpdated || '') <= lu) LIVE_OV[k] = r;
+      if(lu > _liveSince) _liveSince = lu;
+    });
+    _liveOkAt = Date.now();
+    saveLive();
+    return true;
+  } catch(e){
+    console.log('[AMS] Live overrides read failed:', e.message);
+    return false;
+  }
+}
+
+// Replace published rows with any newer live row for the same order. A live
+// row is dropped once the published copy has caught up to it.
+function mergeLiveRows(rows){
+  const keys = Object.keys(LIVE_OV);
+  if(!keys.length) return rows;
+  const pubLU = {};
+  rows.forEach(r=>{
+    const k = String(r.OrderNumber || '').trim();
+    const lu = String(r.LastUpdated || '');
+    if(!(k in pubLU) || lu > pubLU[k]) pubLU[k] = lu;
+  });
+  const newer = new Set();
+  let pruned = false;
+  keys.forEach(k=>{
+    if((pubLU[k] || '') >= String(LIVE_OV[k].LastUpdated || '')){ delete LIVE_OV[k]; pruned = true; }
+    else newer.add(k);
+  });
+  if(pruned) saveLive();
+  if(!newer.size) return rows;
+  return rows.filter(r=>!newer.has(String(r.OrderNumber || '').trim()))
+             .concat([...newer].map(k=>LIVE_OV[k]));
+}
+
 async function loadOverrides(){
   let changed = false;
 
   // ── PRIMARY: Read via published sheet URL (same auth mechanism as feedback CSV) ──
+  // …plus the live changes from Apps Script, fetched at the same time so the
+  // poll takes no longer than before.
+  const livePromise = fetchLiveOverrides();
   try{
     const pubUrl = `${PUBLISHED_SHEET_BASE}?gid=${OVERRIDES_PUB_GID}&single=true&output=csv&t=${Date.now()}`;
     const res     = await fetch(pubUrl, { cache: 'no-store' });
     const csvText = await res.text();
+    await livePromise;
     if(csvText && csvText.length > 10 && !csvText.trim().startsWith('<')){
       const csvRows = parseCSV(csvText);
       if(csvRows.length > 1){
@@ -2014,7 +2102,7 @@ async function loadOverrides(){
           hdrs.forEach((h,i)=>{ obj[h]=(cols[i]||'').replace(/^"|"$/g,'').trim(); });
           return obj;
         }).filter(o=>o.OrderNumber);
-        changed = applyOverrideRows(parsed);
+        changed = applyOverrideRows(mergeLiveRows(parsed));
         lastOverrideSyncOK = Date.now();
         const t = new Date().toLocaleString('en-GB',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
         setSyncStatus(`synced ${t} · ${parsed.length} rows (pub)`, true);
@@ -4148,7 +4236,7 @@ const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbxnWMWGdOU72HJ8
 // itself; every 90s each open tab re-fetches its own HTML (bypassing
 // cache) and compares versions, showing an unmissable "reload to update"
 // banner instead of forcing a reload that could interrupt someone mid-edit.
-const DASHBOARD_VERSION = '2026-07-16-4';
+const DASHBOARD_VERSION = '2026-12-11-1';
 function showUpdateBanner(){
   if(document.getElementById('updateBanner')) return; // already showing
   const bar = document.createElement('div');
