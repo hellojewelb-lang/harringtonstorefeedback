@@ -1191,7 +1191,7 @@ if(LITE){
 try{
   const _view = (LITE && !LITE_HISTORY) ? 'recent' : 'full';
   const _prev = localStorage.getItem('ams_view') || 'full'; // browsers before this change were all on the full view
-  if(_prev !== _view) localStorage.removeItem('ams_pw');
+  /* (2026-12-16) shield is keyed by order@timestamp now, so switching views is safe */
   localStorage.setItem('ams_view', _view);
 }catch(e){}
 
@@ -1212,7 +1212,7 @@ if(typeof Chart !== 'undefined'){
 // page, that they're on the latest version — no need to trust GitHub's
 // commit date or a file's Modified date, which have both caused confusion.
 // ═══════════════════════════════════════════════════════════
-const APP_BUILD = '2026-12-07c';
+const APP_BUILD = '2026-12-16a';
 (function showBuildTag(){
   const el = document.getElementById('buildTag');
   if(el) el.textContent = 'Updated ' + APP_BUILD + (LITE ? (LITE_HISTORY ? ' · Lite mode · all since June' : ' · Lite mode') : '');
@@ -1542,7 +1542,7 @@ async function _flushWrites(){
     } else {
       saveWriteQueue(); // persist: succeeded, item removed from outstanding work
     }
-    if(_writeQ.length) await new Promise(r=>setTimeout(r,400));
+    if(_writeQ.length) await new Promise(r=>setTimeout(r,100));
   }
   _writeBusy = false;
 }
@@ -1589,8 +1589,16 @@ const PENDING_WRITE_GRACE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days — see above
 // to localStorage means the shield survives a reload and keeps protecting
 // a recent save until the sheet genuinely catches up or the grace window
 // passes, exactly as intended.
-let _pendingWrites = {}; // `${idx}:${field}` -> {value, ts}
-try { _pendingWrites = JSON.parse(localStorage.getItem('ams_pw') || '{}'); } catch(e){}
+// (2026-12-16) Stored by the row's own save key (order@timestamp), NOT its
+// row number. Row numbers shift: the Recent/Lite view is a sliding window of
+// the newest ~400 complaints, so after every reload each row moves up by the
+// number of new complaints. A shield stored by row number then pinned your
+// own recent tags onto the WRONG rows for up to 7 days, so the rows you had
+// actually tagged looked like the tag "didn't save" — even though the sheet
+// had it. The old row-number store ('ams_pw') is discarded.
+let _pendingWrites = {}; // `${ovKey}\u0001${field}` -> {value, ts}
+try { localStorage.removeItem('ams_pw'); } catch(e){}
+try { _pendingWrites = JSON.parse(localStorage.getItem('ams_pw2') || '{}'); } catch(e){}
 // Drop anything already past its grace window from a previous session so a
 // long-stale entry can't linger forever.
 (function pruneExpiredPendingWrites(){
@@ -1599,9 +1607,11 @@ try { _pendingWrites = JSON.parse(localStorage.getItem('ams_pw') || '{}'); } cat
     if(now - (_pendingWrites[key]?.ts||0) > PENDING_WRITE_GRACE_MS) delete _pendingWrites[key];
   });
 })();
-function savePendingWrites(){ try{ localStorage.setItem('ams_pw', JSON.stringify(_pendingWrites)); }catch(e){} }
+function savePendingWrites(){ try{ localStorage.setItem('ams_pw2', JSON.stringify(_pendingWrites)); }catch(e){} }
 function markPendingWrite(idx, field, value){
-  _pendingWrites[`${idx}:${field}`] = { value, ts: Date.now() };
+  const k = raw[idx] ? ovKey(raw[idx]) : '';
+  if(!k) return;
+  _pendingWrites[k + '\u0001' + field] = { value, ts: Date.now() };
   savePendingWrites();
 }
 function applyPendingShield(fresh, field){
@@ -1614,13 +1624,18 @@ function applyPendingShield(fresh, field){
   // window exactly as before.
   const grace = (field !== 'C' && now - _liveOkAt < 2*60*1000) ? 10*60*1000 : PENDING_WRITE_GRACE_MS;
   let prunedAny = false;
+  // Find each saved row's CURRENT position from its save key.
+  const posByKey = {};
+  raw.forEach((r,i)=>{ const k = ovKey(r); if(k && !(k in posByKey)) posByKey[k] = i; });
   Object.keys(_pendingWrites).forEach(key=>{
-    const sep = key.lastIndexOf(':');
-    const idx = Number(key.slice(0, sep));
+    const sep = key.lastIndexOf('\u0001');
+    if(sep < 0){ delete _pendingWrites[key]; prunedAny = true; return; }
     const f   = key.slice(sep+1);
     if(f !== field) return;
     const pw = _pendingWrites[key];
     if(now - pw.ts > grace){ delete _pendingWrites[key]; prunedAny = true; return; }
+    const idx = posByKey[key.slice(0, sep)];
+    if(idx === undefined) return; // row not loaded in this view — keep it for later
     if(fresh[idx] === pw.value){ delete _pendingWrites[key]; prunedAny = true; return; } // sheet caught up — confirmed
     fresh[idx] = pw.value; // still stale — keep our own recent write
   });
@@ -2034,13 +2049,24 @@ try{
 } catch(e){}
 function saveLive(){ try{ localStorage.setItem('ams_live', JSON.stringify({rows: LIVE_OV, since: _liveSince})); }catch(e){} }
 
+// (2026-12-16) The deployed Apps Script doesn't know ?action=since yet: it
+// ignores it and sends back the WHOLE overrides sheet (≈1.6 MB, 2–4 s) on
+// every refresh, which the code then threw away. That made every refresh
+// slow. If the answer isn't the new {rows:[…]} format, stop asking for 6 h.
+let _liveUnsupportedUntil = 0;
+try{ _liveUnsupportedUntil = Number(localStorage.getItem('ams_live_off') || 0); }catch(e){}
 async function fetchLiveOverrides(){
   if(!APPS_SCRIPT_URL) return false;
+  if(Date.now() < _liveUnsupportedUntil) return false;
   const since = _liveSince || new Date(Date.now() - 3*24*60*60*1000).toISOString();
   try{
     const res  = await fetch(APPS_SCRIPT_URL + '?action=since&since=' + encodeURIComponent(since) + '&t=' + Date.now(), {cache:'no-store'});
     const json = await res.json();
-    if(!json || !Array.isArray(json.rows)) return false; // older Apps Script without ?action=since
+    if(!json || !Array.isArray(json.rows)){ // older Apps Script without ?action=since
+      _liveUnsupportedUntil = Date.now() + 6*60*60*1000;
+      try{ localStorage.setItem('ams_live_off', String(_liveUnsupportedUntil)); }catch(e){}
+      return false;
+    }
     json.rows.forEach(r=>{
       const k  = String(r.OrderNumber || '').trim();
       if(!k) return;
@@ -2793,8 +2819,8 @@ function applyDaily(){
 }
 
 // ── Live Presence ──────────────────────────────────────────────
-const PRESENCE_ACTIVE = 3 * 60 * 1000;  // green dot: seen within 3 min
-const PRESENCE_STALE  = 10 * 60 * 1000; // grey dot: seen within 10 min
+const PRESENCE_ACTIVE = 7 * 60 * 1000;  // green dot: seen within 7 min (heartbeat is every 5 min)
+const PRESENCE_STALE  = 15 * 60 * 1000; // grey dot: seen within 15 min
 
 const _presenceColors = ['#6366f1','#0891b2','#059669','#d97706','#7c3aed','#db2777','#0284c7'];
 function _nameColor(n){ return _presenceColors[n.split('').reduce((a,c)=>a+c.charCodeAt(0),0) % _presenceColors.length]; }
@@ -2803,6 +2829,9 @@ function pushPresence(){
   const username = localStorage.getItem('ams_username');
   if(!username || !APPS_SCRIPT_URL) return;
   ONLINE_USERS[username] = Date.now();
+  // (2026-12-16) Each save takes ~3 s at Google and saves go one at a time,
+  // so a heartbeat used to hold up real tag saves. Skip it while saves wait.
+  if(_writeQ.length || _writeBusy || _backoffWaiting.length){ renderPresence(); return; }
   pushOverride('_P:' + username, 'S', String(Date.now()));
   renderPresence();
 }
@@ -4236,7 +4265,7 @@ const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbxnWMWGdOU72HJ8
 // itself; every 90s each open tab re-fetches its own HTML (bypassing
 // cache) and compares versions, showing an unmissable "reload to update"
 // banner instead of forcing a reload that could interrupt someone mid-edit.
-const DASHBOARD_VERSION = '2026-12-11-1';
+const DASHBOARD_VERSION = '2026-12-16-1';
 function showUpdateBanner(){
   if(document.getElementById('updateBanner')) return; // already showing
   const bar = document.createElement('div');
@@ -4706,7 +4735,7 @@ function changeName(){
     renderTab('today');
     initUserName();
     pushPresence(); // announce yourself as online
-    setInterval(pushPresence, 60000); // heartbeat every 60s so teammates see you're still active
+    setInterval(pushPresence, 5*60000); // (2026-12-16) heartbeat every 5 min — was every 60 s; 31,000 of the Change Log's 85,000 rows were heartbeats
     // Force charts to recalculate dimensions after layout settles
     requestAnimationFrame(()=>{
       Object.values(_ovCharts).forEach(c=>{ try{ c.resize(); }catch(e){} });
